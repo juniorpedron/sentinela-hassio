@@ -708,7 +708,7 @@ async function carregarCategorias() {
   } catch (e) { console.error("categorias", e); }
 }
 
-const EV_ROTULO = { "inbound.tcp": "Conexão vinda de fora", "device.new": "Aparelho novo", "device.update": "Alteração no painel",
+const EV_ROTULO = { "inbound.tcp": "Conexão vinda de fora", "inbound.answered": "Porta aberta para a internet", "device.new": "Aparelho novo", "device.update": "Alteração no painel",
   "device.alias": "Vínculo de MAC", "passive.name": "Nome descoberto", "discovery.ssdp": "Descoberta (UPnP)", "discovery.sweep": "Varredura da rede" };
 const EV_ROTINA = new Set(["discovery.ssdp", "discovery.sweep", "passive.name"]);
 
@@ -767,7 +767,34 @@ async function carregarDevices() {
     estado.devices = estado.todosDevs.filter((d) => !ehInternoDev(d));
     const nn = $("#nav-n-dev"); if (nn) nn.textContent = estado.devices.filter((d) => d.active).length;
     renderDevices(); atualizarNivel(); preencherSelectDev();
+    if ((estado.devices || []).some((d) => d.active && d.private_mac && (d.trust_state || "unknown") === "unknown")) carregarSugestoes();
+    else $("#sugestoes").classList.add("oculto");
   } catch (e) { console.error("devices", e); $("#lista-devices").innerHTML = '<p class="vazio">Falha ao carregar.</p>'; }
+}
+
+// "Este aparelho novo parece ser o iPhone de fulano": o usuário confirma com um clique.
+async function carregarSugestoes() {
+  const cont = $("#sugestoes"); if (!cont) return;
+  try {
+    const lista = await apiGet("/api/suggestions?hours=24");
+    cont.classList.toggle("oculto", !lista.length);
+    cont.innerHTML = lista.map((s) => `
+      <div class="sugestao${s.suggestion.strong ? " forte" : ""}">
+        <span class="novo-ic">${KIND_ICON[s.kind] || "❔"}</span>
+        <div class="sugestao-txt"><b>${esc(s.device)}</b> ${s.suggestion.strong ? "é provavelmente" : "pode ser"} <b>${esc(s.suggestion.name)}</b> com MAC novo
+          <small>${esc(s.suggestion.why)}${s.suggestion.score != null ? ` · semelhança ${Math.round(100 * s.suggestion.score)}%` : ""}</small></div>
+        <button class="btn btn-trusted" data-sim="${esc(s.device_id)}" data-alvo="${esc(s.suggestion.id)}">É ele</button>
+        <button class="btn" data-nao="${esc(s.device_id)}" data-alvo="${esc(s.suggestion.id)}">Não é</button>
+      </div>`).join("");
+    cont.querySelectorAll("[data-sim]").forEach((b) => b.addEventListener("click", async () => {
+      if (await vincular(b.dataset.sim, b.dataset.alvo)) { await carregarDevices(); carregarTrafego(); } }));
+    cont.querySelectorAll("[data-nao]").forEach((b) => b.addEventListener("click", async () => {
+      const t = getToken(); if (!t) return;
+      const r = await fetch(U(`/api/devices/${encodeURIComponent(b.dataset.nao)}/not-same`), {
+        method: "POST", headers: { "Content-Type": "application/json", "X-Sentinela-Token": t }, body: JSON.stringify({ primary_id: b.dataset.alvo }) });
+      if (r.status === 401) { localStorage.removeItem("sentinela_token"); alert("Token inválido. Tente de novo."); return; }
+      carregarSugestoes(); }));
+  } catch (e) { console.error("sugestoes", e); }
 }
 
 function preencherSelectDev() {
@@ -1073,7 +1100,7 @@ function renderDetalhe(dev, flows, dns, uso) {
     ${linhaProp("nome na rede", esc(dev.hostname || "—"))}
     ${m.ua ? linhaProp("navegador / app", `<span class="mono quebra">${esc(m.ua)}</span>`) : ""}
     ${m.dhcp_vendor ? linhaProp("classe DHCP", `<span class="mono">${esc(m.dhcp_vendor)}</span>`) : ""}
-    ${dev.private_mac ? linhaProp("mac privado", "sim — endereço aleatório; o mesmo aparelho pode reaparecer com outro MAC") : ""}
+    ${dev.private_mac ? linhaProp("mac privado", "sim — endereço aleatório; pode reaparecer com outro MAC. Em iPhone e Apple Watch: Ajustes › Wi-Fi › (i) da rede › Endereço Wi-Fi Privado › Fixo") : ""}
     ${linhaProp("primeira vez", hora(dev.first_seen))}
   </div>`;
   const membros = dev.members || [];

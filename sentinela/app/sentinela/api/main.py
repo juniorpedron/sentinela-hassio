@@ -16,6 +16,7 @@ import csv
 import io
 import ipaddress
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -280,6 +281,40 @@ def create_app(storage, controls=None) -> FastAPI:
         )
         return {"ok": True, "alias_of": alvo}
 
+    async def _sugestoes() -> dict[str, dict]:
+        """Sugestoes de dono (30 dias de uso); em cache por 10 min, pois varre a tabela usage."""
+        aparelhos, mapa = await _grupos()
+        chave = tuple(sorted((a["id"], len(a["members"]), a.get("trust_state") or "", a.get("label") or "",
+                              str(a["meta"].get("nao_e") or "")) for a in aparelhos))
+        guardado = getattr(app.state, "sugestoes", None)
+        if guardado and guardado[0] == chave and time.monotonic() - guardado[1] < 600:
+            return guardado[2]
+        conexoes = await app.state.storage.conns_por_host(hours=720)
+        s = await asyncio.to_thread(identify.sugerir_donos, aparelhos, conexoes, mapa)
+        app.state.sugestoes = (chave, time.monotonic(), s)
+        return s
+
+    @app.get("/api/suggestions")
+    async def suggestions(hours: int = Query(default=720, ge=1, le=720)) -> list[dict]:
+        """MACs novos que parecem ser um aparelho ja conhecido (o usuario confirma)."""
+        sug = await _sugestoes()
+        return [{"device_id": d["id"], "device": d["display_name"], "kind": d["kind"], "ip4": d.get("ip4"),
+                 "mac": d.get("mac"), "first_seen": d.get("first_seen"), "last_seen": d.get("last_seen"),
+                 "suggestion": sug[d["id"]]}
+                for d in await _devices(hours=hours) if d["id"] in sug and d["active"]]
+
+    @app.post("/api/devices/{device_id}/not-same", dependencies=[Depends(_require_token)])
+    async def not_same(device_id: str, body: AliasBody) -> dict:
+        """O usuario disse que este aparelho NAO e ``primary_id``: nao sugerir de novo."""
+        st = app.state.storage
+        dev = await st.get_device(device_id)
+        if dev is None or not body.primary_id:
+            raise HTTPException(status_code=404, detail="Dispositivo nao encontrado")
+        ja = list(identify.parse_meta(dev.get("meta")).get("nao_e") or [])
+        if body.primary_id not in ja:
+            await st.set_device_meta_key(device_id, "nao_e", ja + [body.primary_id])
+        return {"ok": True}
+
     @app.get("/api/overview")
     async def overview(hours: int = Query(default=24, ge=1, le=720)) -> dict:
         """Resumo da janela: ativos, volume, quem mais usa e o que mais e usado."""
@@ -532,20 +567,29 @@ def create_app(storage, controls=None) -> FastAPI:
                           "text": ", ".join(d["display_name"] for d in quarentena[:4]), "view": "dispositivos"})
 
         corte = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-        entradas = [e for e in await st.list_events(severity="warning", limit=500)
-                    if e.get("type") == "inbound.tcp" and str(e.get("ts")) > corte]
+        avisos = [e for e in await st.list_events(severity="warning", limit=1000) if str(e.get("ts")) > corte]
+        respondidas = [e for e in avisos if e.get("type") == "inbound.answered"]
+        if respondidas:
+            itens.append({"sev": "alert", "title": f"{len(respondidas)} conexão(ões) da internet foram ACEITAS por aparelhos da casa",
+                          "text": "; ".join(sorted({str(e.get("detail")) for e in respondidas})[:3])
+                                  + ". Se não for algo que você liberou, feche a entrada IPv6 no roteador.",
+                          "view": "eventos"})
+        entradas = [e for e in avisos if e.get("type") == "inbound.tcp"]
         if entradas:
             alvos = sorted({nomes_ev for nomes_ev in (
                 next((d["display_name"] for d in devs if any(m["id"] == e.get("device_id") for m in d["members"])), None)
                 for e in entradas) if nomes_ev})
             itens.append({"sev": "warn", "title": f"{len(entradas)} tentativa(s) de conexão vindas de fora em 24 h",
-                          "text": "Alvo: " + (", ".join(alvos[:4]) or "?") + ". Normalmente o roteador bloqueia; vale conferir se não é esperado.",
+                          "text": "Alvo: " + (", ".join(alvos[:4]) or "?") + ". Elas passaram pelo roteador e chegaram ao aparelho "
+                                  "(em geral por IPv6, que não tem NAT). Ative o firewall IPv6 do roteador.",
                           "view": "eventos"})
 
         novos = [d for d in ativos if d["novo"] and (d.get("trust_state") or "unknown") == "unknown"]
+        sug = await _sugestoes() if novos else {}
         if novos:
             itens.append({"sev": "warn", "title": f"{len(novos)} aparelho(s) novo(s) ainda sem classificação",
-                          "text": ", ".join(d["display_name"] for d in novos[:4]) + ". Abra e diga se é confiável.",
+                          "text": ", ".join(d["display_name"] + (f" (parece {sug[d['id']]['name']})" if d["id"] in sug else "")
+                                            for d in novos[:4]) + ". Abra e diga se é confiável.",
                           "view": "dispositivos"})
 
         desconhecidos = [d for d in ativos if (d.get("trust_state") or "unknown") == "unknown" and not d["novo"]]

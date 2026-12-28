@@ -67,6 +67,8 @@ _VENDOR_RULES: list[tuple[str, str]] = [
 ]
 
 _UA_RULES: list[tuple[str, str, str]] = [
+    # o navegador do Kindle diz "Linux; like iPhone": testar antes de "iphone"
+    (r"kindle|like iphone.*webkit/528", "tablet", "Kindle"),
     (r"iphone", "phone", "iOS"),
     (r"ipad", "tablet", "iPadOS"),
     (r"watch ?os", "watch", "watchOS"),
@@ -214,6 +216,8 @@ def display_name(dev: dict) -> str:
             return str(cand)
     kind, _ = guess_kind(dev)
     base = KINDS.get(kind, KINDS["unknown"])[0] if kind != "unknown" else "Dispositivo"
+    if os_from_ua(meta.get("ua"))[1] == "Kindle":
+        base = "Kindle"
     vendor = (dev.get("mac_vendor") or "").split(",")[0].split(" ")[0]
     if vendor and kind in ("unknown", "iot", "computer", "router"):
         base = f"{base} {vendor}"
@@ -387,3 +391,102 @@ def agrupar(devs: list[dict]) -> tuple[list[dict], dict[str, str]]:
         saida.append(ap)
     saida.sort(key=lambda a: str(a.get("last_seen") or ""), reverse=True)
     return saida, mapa
+
+
+# ---------------------------------------------------------------------------
+# De quem e este MAC novo? (sugestao, nunca confianca automatica)
+# ---------------------------------------------------------------------------
+# iPhone com "Endereco Wi-Fi Privado: Rotativo" troca de MAC a cada ~14 dias e
+# nao anuncia nome no DHCP: nada liga o registro novo ao antigo, e a marca de
+# confiavel fica no registro velho. O que continua igual sao os servicos que o
+# aparelho usa. Comparamos esses dominios (pesando mais os raros na casa) com os
+# aparelhos conhecidos que NAO estavam ativos ao mesmo tempo.
+# Limiares calibrados em 28/12/2026 com 5 trocas reais.
+
+_LIMIAR_FORTE, _LIMIAR_POSSIVEL, _FOLGA_FORTE = 0.35, 0.28, 1.5
+_SUFIXO_DUPLO = {"com", "net", "org", "gov", "co", "edu"}
+
+
+def dominio(host: Optional[str]) -> Optional[str]:
+    """Dominio registrado do host (``a.b.uol.com.br`` -> ``uol.com.br``); None se for IP."""
+    h = str(host or "").strip(".").lower()
+    if "." not in h or ":" in h or is_ip_like(h):
+        return None
+    p = h.split(".")
+    n = 3 if len(p) > 2 and len(p[-1]) == 2 and p[-2] in _SUFIXO_DUPLO else 2
+    return ".".join(p[-n:])
+
+
+def _familia(ap: dict) -> str:
+    meta = parse_meta(ap.get("meta"))
+    s = f"{meta.get('os') or ''} {os_from_ua(meta.get('ua'))[1] or ''}".lower()
+    if re.search(r"apple|ios|macos|ipados|watchos", s):
+        return "apple"
+    return "android" if "android" in s else s.strip()
+
+
+def _membros_sobrepoem(a: dict, b: dict, folga_h: float = 2.0) -> bool:
+    return any(_sobrepoe(m, n, folga_h) for m in a.get("members") or [a] for n in b.get("members") or [b])
+
+
+def sugerir_donos(aparelhos: list[dict], conexoes: list[dict], mapa: dict[str, str]) -> dict[str, dict]:
+    """{id do aparelho sem dono: sugestao} para os MACs privados sem classificacao.
+
+    ``conexoes``: linhas ``{device_id, host, conns}``. Sugestao: ``id``, ``name``,
+    ``score`` (0-1), ``strong`` e ``why``.
+    """
+    import math
+
+    uso: dict[str, dict[str, int]] = {}
+    for c in conexoes:
+        d = dominio(c.get("host"))
+        if d:
+            u = uso.setdefault(mapa.get(c["device_id"], c["device_id"]), {})
+            u[d] = u.get(d, 0) + int(c.get("conns") or 0)
+    freq: dict[str, int] = {}
+    for u in uso.values():
+        for d in u:
+            freq[d] = freq.get(d, 0) + 1
+
+    def vetor(i: str) -> dict[str, float]:
+        return {d: (1 + math.log(max(1, n))) * math.log(len(uso) / freq[d]) for d, n in uso.get(i, {}).items()}
+
+    vet = {i: vetor(i) for i in uso}
+    norma = {i: math.sqrt(sum(x * x for x in v.values())) for i, v in vet.items()}
+
+    def parecido(a: str, b: str) -> float:
+        if not norma.get(a) or not norma.get(b):
+            return 0.0
+        return sum(x * vet[b].get(d, 0.0) for d, x in vet[a].items()) / (norma[a] * norma[b])
+
+    conhecidos = [a for a in aparelhos if a.get("label") and a.get("trust_state") == "trusted"
+                  and is_private_mac(a.get("mac"))]
+    saida: dict[str, dict] = {}
+    for ap in aparelhos:
+        if ap.get("label") or (ap.get("trust_state") or "unknown") != "unknown" or not is_private_mac(ap.get("mac")):
+            continue
+        tipo, fam = guess_kind(ap)[0], _familia(ap)
+        recusados = set(parse_meta(ap.get("meta")).get("nao_e") or [])
+        cands = [c for c in conhecidos if c["id"] not in recusados and guess_kind(c)[0] == tipo
+                 and _familia(c) == fam and not _membros_sobrepoem(ap, c)]
+        if not cands:
+            continue
+        if tipo == "watch":            # relogio quase nao gera trafego proprio: so vale se houver um unico
+            if len(cands) == 1:
+                saida[ap["id"]] = {"id": cands[0]["id"], "name": cands[0]["label"], "score": None, "strong": False,
+                                   "why": "único relógio conhecido que não estava ativo ao mesmo tempo"}
+            continue
+        notas = sorted(((parecido(ap["id"], c["id"]), c) for c in cands), key=lambda t: t[0], reverse=True)
+        s1, melhor = notas[0]
+        s2 = notas[1][0] if len(notas) > 1 else 0.0
+        if s1 < _LIMIAR_POSSIVEL or s1 <= s2:
+            continue
+        comuns = sorted((d for d in vet[ap["id"]] if d in vet[melhor["id"]] and freq[d] <= max(2, len(uso) // 4)),
+                        key=lambda d: freq[d])[:4]
+        saida[ap["id"]] = {
+            "id": melhor["id"], "name": melhor["label"], "score": round(s1, 2),
+            "strong": s1 >= _LIMIAR_FORTE and s1 >= _FOLGA_FORTE * s2,
+            "why": "usa os mesmos serviços" + (" (" + ", ".join(comuns) + ")" if comuns else "")
+                   + " e nunca esteve ativo ao mesmo tempo",
+        }
+    return saida

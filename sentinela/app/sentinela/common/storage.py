@@ -209,6 +209,9 @@ class Storage:
     ) -> list[dict]:
         return []
 
+    async def conns_por_host(self, hours: int = 24) -> list[dict]:
+        return []
+
     async def activity_by_device(self, hours: int = 24) -> dict:
         """{device_id: {flows, dns, last_flow, last_dns}} na janela."""
         return {}
@@ -965,6 +968,14 @@ class SqliteStorage(Storage):
             "WHERE bucket >= ? GROUP BY device_id, host "
             "ORDER BY sum(bytes_up) + sum(bytes_down) DESC LIMIT ?",
             (cut, limit),
+        )
+
+    async def conns_por_host(self, hours: int = 24) -> list[dict]:
+        """Conexoes por registro x host (base do reconhecimento de dono)."""
+        return await self._fetchall(
+            "SELECT device_id, host, sum(conns) AS conns FROM usage "
+            "WHERE bucket >= ? GROUP BY device_id, host",
+            (self._cutoff_bucket(hours),),
         )
 
     async def usage_by_hour(self, hours: int = 24) -> dict:

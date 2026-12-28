@@ -179,6 +179,7 @@ class Rastreador:
         self.conns: OrderedDict[tuple, dict] = OrderedDict()
         self.dd_dns, self.dd_flow, self.dd_in = Dedupe(), Dedupe(), Dedupe(ttl=86400)
         self.meta_vista: dict[str, dict] = {}
+        self.entradas: OrderedDict = OrderedDict()   # SYN vindos de fora, a espera de resposta
         self._lock = threading.Lock()
         self._uso: dict[tuple, list] = {}    # (mac, host, proto) -> [up, down, conns]
         # diagnostico: ultimas conexoes com volume alto (para conferir se a medicao e real)
@@ -373,6 +374,9 @@ class Rastreador:
                     pass                   # vizinho da propria rede (ex.: o roteador lendo UPnP da TV): nao e entrada
                 else:                      # alguem de FORA abrindo conexao para dentro
                     self.stats["entrada"] += 1
+                    self.entradas[(mac, lport, str(remoto))] = agora
+                    while len(self.entradas) > 5000:
+                        self.entradas.popitem(last=False)
                     if self.dd_in.novo((mac, lport), agora):
                         self.emit_event(
                             mac=mac, ip=ip, severity="warning", type="inbound.tcp",
@@ -381,6 +385,15 @@ class Rastreador:
                         )
             elif c is not None and not saindo:
                 c["isn_s"] = t.seq         # SYN-ACK do servidor
+            elif saindo and self.entradas.pop((mac, lport, str(remoto)), None) is not None:
+                # o aparelho ACEITOU a conexao de fora: a porta esta aberta para a internet
+                self.stats["entrada_aceita"] = self.stats.get("entrada_aceita", 0) + 1
+                if self.dd_in.novo((mac, lport, "aceita"), agora):
+                    self.emit_event(
+                        mac=mac, ip=ip, severity="warning", type="inbound.answered",
+                        title=f"Porta {lport} aberta para a internet: o aparelho aceitou a conexao",
+                        detail=f"{ip}:{lport} respondeu a {self._nome(remoto) or remoto}",
+                    )
             return
 
         # ---- carga util: TLS ClientHello / HTTP ----

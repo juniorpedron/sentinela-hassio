@@ -514,3 +514,12 @@ body[data-view="dispositivos"] .lista-devices { grid-template-columns: repeat(au
 .fx-no.apagado { opacity: .25; }
 #mapa-modo .aba { padding: 4px 10px; font-size: 10.5px; }
 body[data-view="mapa"] .fluxo-svg { max-height: none; }
+
+/* sugestão de dono (MAC novo que parece um aparelho conhecido) */
+.sugestoes { display: flex; flex-direction: column; gap: 8px; margin: 0 10px 12px; }
+.sugestoes.oculto { display: none; }
+.sugestao { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 12px; border-radius: 10px;
+  background: var(--bg); border: 1px solid var(--amb); }
+.sugestao.forte { border-color: var(--ok); }
+.sugestao-txt { flex: 1 1 260px; font-size: 13.5px; }
+.sugestao-txt small { display: block; font-size: 12px; color: var(--txt-fraco); margin-top: 2px; }

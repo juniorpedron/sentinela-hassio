@@ -4,7 +4,7 @@ Monitor da rede doméstica que roda 24/7 no mesmo Pi do Home Assistant, dentro d
 UI autenticada do HA (Ingress). Lê uma **cópia** do tráfego pela porta espelhada
 do switch (SPAN) e mostra quem está na rede e o que cada aparelho acessa.
 
-## O que este build faz (v0.3.1)
+## O que este build faz (v0.5.0)
 
 **Inventário e identificação**
 - Descoberta por ARP, ping, mDNS e SSDP; fabricante pelo MAC.
@@ -13,6 +13,14 @@ do switch (SPAN) e mostra quem está na rede e o que cada aparelho acessa.
 - Tipo do aparelho (celular, computador, TV, videogame, casa inteligente…) por
   heurística; o painel mostra de onde veio o palpite.
 - MAC privado (aleatório) sinalizado; rede interna do HA fica fora da lista.
+
+**MAC novo de aparelho conhecido (v0.5.0)**
+- iPhone e Apple Watch com "Endereço Wi-Fi Privado: Rotativo" trocam de MAC a cada
+  poucos dias e não anunciam nome: reapareciam como desconhecidos. O painel agora
+  compara os serviços usados e sugere "é provavelmente X", com botões *É ele* / *Não é*.
+  A confiança nunca é dada sozinha. Correção definitiva: pôr *Fixo* no aparelho.
+- Aviso separado quando um aparelho **aceita** uma conexão vinda da internet
+  (`inbound.answered`), e não só quando alguém tenta.
 
 **Um aparelho, vários MACs**
 - O rastreio é por MAC. Celulares usam MAC privado, que pode mudar; cada MAC novo

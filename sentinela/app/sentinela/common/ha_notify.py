@@ -115,12 +115,27 @@ class AvisoNovos:
         self._momentos.append(agora)
         return True
 
+    async def _parece(self, devs: list[dict], device_id: str) -> dict:
+        """Dono provavel pelo uso (so palpite; o aviso sai de qualquer jeito)."""
+        try:
+            aparelhos, mapa = identify.agrupar(devs)
+            conexoes = await self.storage.conns_por_host(hours=720)
+            s = identify.sugerir_donos(aparelhos, conexoes, mapa).get(mapa.get(device_id))
+            return {"looks_like": s["name"]} if s else {}
+        except Exception as exc:
+            log.warning("sugestao de dono falhou: %s", exc)
+            return {}
+
     async def _tratar(self, device_id: str) -> None:
         try:
             await asyncio.sleep(self.espera_s)
-            aviso = montar_aviso(await self.storage.list_devices(), device_id, self.lan_net)
+            devs = await self.storage.list_devices()
+            aviso = montar_aviso(devs, device_id, self.lan_net)
             if aviso is None:
                 return
+            aviso.update(await self._parece(devs, device_id))
+            if aviso.get("looks_like"):
+                aviso["name"] += f" — parece {aviso['looks_like']} com MAC novo"
             if not self._dentro_do_limite():
                 self.descartados += 1
                 log.warning("aviso de aparelho novo descartado (limite por hora): %s", aviso["name"])
