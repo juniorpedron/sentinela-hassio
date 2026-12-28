@@ -1,4 +1,4 @@
-"""Aviso de "aparelho novo na rede" para o Home Assistant (webhook local).
+"""Avisos para o Home Assistant (webhook local): aparelho novo e porta aberta.
 
 O Sentinela chama um webhook do Home Assistant quando aparece um aparelho que
 ele nunca viu. Quem decide o que fazer (notificar o celular, etc.) e uma
@@ -11,6 +11,10 @@ Cuidados para nao virar spam:
     que so trocou de MAC privado;
   - nao avisa de aparelho ja rotulado/classificado, nem de endereco fora da LAN;
   - no maximo ``LIMITE_POR_HORA`` avisos por hora (banco vazio no primeiro uso).
+
+Porta aberta (``inbound.answered``: o aparelho aceitou conexao vinda da internet)
+sai na hora, uma vez por aparelho e porta a cada ``REPETE_PORTA_S``, com limite
+por hora proprio: uma leva de aparelhos novos nao pode calar este aviso.
 """
 
 from __future__ import annotations
@@ -30,6 +34,8 @@ log = logging.getLogger("sentinela.ha_notify")
 
 ESPERA_S = 180.0
 LIMITE_POR_HORA = 6
+REPETE_PORTA_S = 7 * 86400.0
+_PORTA = re.compile(r"[Pp]orta (\d+)")
 _ID_OK = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 
@@ -73,6 +79,26 @@ def montar_aviso(devs: list[dict], device_id: str, lan_net: Any = None) -> Optio
     }
 
 
+def montar_aviso_porta(devs: list[dict], evento: dict, lan_net: Any = None) -> Optional[dict]:
+    """Conteudo do aviso de porta aberta. Vale para qualquer aparelho, confiavel ou nao."""
+    m = _PORTA.search(evento.get("title") or "")
+    if not m:
+        return None
+    aparelhos, mapa = identify.agrupar(devs)
+    raiz = mapa.get(evento.get("device_id"))
+    ap = next((a for a in aparelhos if a["id"] == raiz), None)
+    e = identify.enrich(ap, lan_net) if ap else {}
+    return {
+        "type": "port.open",
+        "id": raiz or "",
+        "name": e.get("display_name") or "Aparelho desconhecido",
+        "kind": e.get("kind_label") or "",
+        "ip": e.get("ip4") or e.get("ip6") or "",
+        "port": int(m.group(1)),
+        "detail": evento.get("detail") or "",
+    }
+
+
 def _post(url: str, corpo: dict) -> None:
     data = json.dumps(corpo, default=str).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
@@ -80,7 +106,7 @@ def _post(url: str, corpo: dict) -> None:
 
 
 class AvisoNovos:
-    """Listener do storage: agenda o aviso de cada dispositivo novo."""
+    """Listener do storage: avisa de dispositivo novo e de porta aberta."""
 
     def __init__(self, storage: Any, url: str, lan_cidr: Optional[str] = None,
                  espera_s: float = ESPERA_S, enviar=_post) -> None:
@@ -91,6 +117,8 @@ class AvisoNovos:
         self.enviados = 0
         self.descartados = 0
         self._momentos: list[float] = []
+        self._momentos_porta: list[float] = []
+        self._portas: dict[tuple, float] = {}
         self._tarefas: set = set()
         try:
             self.lan_net = ipaddress.ip_network(lan_cidr, strict=False) if lan_cidr else None
@@ -98,22 +126,57 @@ class AvisoNovos:
             self.lan_net = None
 
     def __call__(self, msg: dict) -> None:
-        if msg.get("kind") != "device":
+        dados = msg.get("payload") or {}
+        if msg.get("kind") == "event" and dados.get("type") == "inbound.answered":
+            coro = self._tratar_porta(dados)
+        elif msg.get("kind") == "device" and dados.get("id"):
+            coro = self._tratar(dados["id"])
+        else:
             return
-        device_id = (msg.get("payload") or {}).get("id")
-        if not device_id:
-            return
-        t = asyncio.ensure_future(self._tratar(device_id))
+        t = asyncio.ensure_future(coro)
         self._tarefas.add(t)
         t.add_done_callback(self._tarefas.discard)
 
-    def _dentro_do_limite(self) -> bool:
+    @staticmethod
+    def _cabe(momentos: list[float]) -> bool:
         agora = time.monotonic()
-        self._momentos = [m for m in self._momentos if agora - m < 3600]
-        if len(self._momentos) >= LIMITE_POR_HORA:
+        momentos[:] = [m for m in momentos if agora - m < 3600]
+        if len(momentos) >= LIMITE_POR_HORA:
             return False
-        self._momentos.append(agora)
+        momentos.append(agora)
         return True
+
+    def _dentro_do_limite(self) -> bool:
+        return self._cabe(self._momentos)
+
+    async def _tratar_porta(self, evento: dict) -> None:
+        chave = None
+        try:
+            aviso = montar_aviso_porta(await self.storage.list_devices(), evento, self.lan_net)
+            if aviso is None:
+                return
+            agora = time.monotonic()
+            chave = (aviso["id"], aviso["port"])
+            if agora - self._portas.get(chave, float("-inf")) < REPETE_PORTA_S:
+                chave = None             # ja avisado: um erro abaixo nao deve liberar a chave
+                return
+            if not self._cabe(self._momentos_porta):
+                chave = None
+                self.descartados += 1
+                log.warning("aviso de porta aberta descartado (limite por hora): %s porta %s",
+                            aviso["name"], aviso["port"])
+                return
+            self._portas[chave] = agora
+            await asyncio.get_running_loop().run_in_executor(None, self.enviar, self.url, aviso)
+            self.enviados += 1
+            log.info("aviso de porta aberta enviado ao Home Assistant: %s porta %s",
+                     aviso["name"], aviso["port"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if chave is not None:
+                self._portas.pop(chave, None)   # nao chegou: a proxima ocorrencia tenta de novo
+            log.warning("aviso de porta aberta falhou: %s", exc)
 
     async def _parece(self, devs: list[dict], device_id: str) -> dict:
         """Dono provavel pelo uso (so palpite; o aviso sai de qualquer jeito)."""
