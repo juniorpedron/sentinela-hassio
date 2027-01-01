@@ -30,6 +30,7 @@ import re
 import socket
 import struct
 import sys
+import time
 from typing import Iterable
 
 log = logging.getLogger("sentinela.discovery")
@@ -345,6 +346,10 @@ class _VendorResolver:
             return None
 
 
+SSDP_REPETE_S = 86400.0
+_ssdp_avisado: dict[str, float] = {}
+
+
 async def discover_once(storage, settings, vendor: _VendorResolver) -> int:
     """Executa UM ciclo completo de descoberta e persiste no storage.
 
@@ -392,7 +397,10 @@ async def discover_once(storage, settings, vendor: _VendorResolver) -> int:
 
         # Enriquecimento: se o IP tambem respondeu a SSDP, registra um evento
         # informativo (indica servico UPnP ativo naquele host).
-        if ip in ssdp_ips:
+        # Uma vez por dia por aparelho: a cada varredura, enchia a lista de eventos.
+        agora = time.monotonic()
+        if ip in ssdp_ips and agora - _ssdp_avisado.get(device_id, float("-inf")) >= SSDP_REPETE_S:
+            _ssdp_avisado[device_id] = agora
             try:
                 await storage.add_event(
                     device_id=device_id,

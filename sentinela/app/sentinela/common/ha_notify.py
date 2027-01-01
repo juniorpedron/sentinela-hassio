@@ -15,6 +15,10 @@ Cuidados para nao virar spam:
 Porta aberta (``inbound.answered``: o aparelho aceitou conexao vinda da internet)
 sai na hora, uma vez por aparelho e porta a cada ``REPETE_PORTA_S``, com limite
 por hora proprio: uma leva de aparelhos novos nao pode calar este aviso.
+
+Presenca (``Presenca``): manda ao HA a lista de celulares e relogios vistos na
+rede ha pouco, quando a lista muda e a cada ``BATIMENTO_S``. O GPS dos celulares
+pode congelar; a rede nao. Quem conta como "gente em casa" e decisao do HA.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import logging
 import re
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sentinela.common import identify
@@ -35,6 +40,10 @@ log = logging.getLogger("sentinela.ha_notify")
 ESPERA_S = 180.0
 LIMITE_POR_HORA = 6
 REPETE_PORTA_S = 7 * 86400.0
+PRESENTE_S = 1800.0        # visto ha menos disto = esta em casa (celular dormindo some por minutos)
+REDE_VIVA_S = 900.0        # nenhum aparelho visto neste prazo = varredura parada, nao casa vazia
+BATIMENTO_S = 1800.0
+KINDS_PRESENCA = ("phone", "watch")
 _PORTA = re.compile(r"[Pp]orta (\d+)")
 _ID_OK = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
@@ -210,3 +219,64 @@ class AvisoNovos:
             raise
         except Exception as exc:  # um aviso nunca derruba o coletor
             log.warning("aviso de aparelho novo falhou: %s", exc)
+
+
+def celulares_presentes(devs: list[dict], lan_net: Any = None,
+                        agora: Optional[datetime] = None) -> Optional[list[dict]]:
+    """Celulares e relogios vistos ha menos de PRESENTE_S. None = rede sem leitura recente."""
+    agora = agora or datetime.now(timezone.utc)
+    vistos, rede_viva = [], False
+    for ap in identify.agrupar(devs)[0]:
+        visto = identify._dt(ap.get("last_seen"))
+        if visto is None or identify.is_internal(ap, lan_net):
+            continue
+        idade = agora - visto
+        rede_viva = rede_viva or idade <= timedelta(seconds=REDE_VIVA_S)
+        if idade > timedelta(seconds=PRESENTE_S):
+            continue
+        e = identify.enrich(ap, lan_net)
+        if e["kind"] in KINDS_PRESENCA:
+            vistos.append({"name": e["display_name"], "kind": e["kind"],
+                           "trusted": (ap.get("trust_state") or "unknown") == "trusted"})
+    return sorted(vistos, key=lambda v: v["name"]) if rede_viva else None
+
+
+class Presenca:
+    """Laco que informa ao HA quais celulares e relogios estao na rede."""
+
+    def __init__(self, storage: Any, url: str, lan_cidr: Optional[str] = None,
+                 enviar=_post) -> None:
+        self.storage = storage
+        self.url = url
+        self.enviar = enviar
+        self._ultimo: Optional[list[dict]] = None
+        self._quando = float("-inf")
+        try:
+            self.lan_net = ipaddress.ip_network(lan_cidr, strict=False) if lan_cidr else None
+        except ValueError:
+            self.lan_net = None
+
+    async def passo(self) -> bool:
+        """Uma verificacao; True se mandou a lista ao HA."""
+        lista = celulares_presentes(await self.storage.list_devices(), self.lan_net)
+        if lista is None:
+            return False
+        agora = time.monotonic()
+        if lista == self._ultimo and agora - self._quando < BATIMENTO_S:
+            return False
+        await asyncio.get_running_loop().run_in_executor(
+            None, self.enviar, self.url, {"type": "presence", "phones": lista})
+        self._ultimo, self._quando = lista, agora   # so depois de chegar: falha tenta de novo
+        return True
+
+    async def run_forever(self, espera_inicial_s: float = 300.0, intervalo_s: float = 60.0) -> None:
+        # Apos ficar parado, o last_seen de todos esta velho: espera algumas varreduras.
+        await asyncio.sleep(espera_inicial_s)
+        while True:
+            try:
+                await self.passo()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("aviso de presenca falhou: %s", exc)
+            await asyncio.sleep(intervalo_s)

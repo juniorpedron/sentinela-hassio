@@ -4,7 +4,7 @@ Monitor da rede doméstica que roda 24/7 no mesmo Pi do Home Assistant, dentro d
 UI autenticada do HA (Ingress). Lê uma **cópia** do tráfego pela porta espelhada
 do switch (SPAN) e mostra quem está na rede e o que cada aparelho acessa.
 
-## O que este build faz (v0.5.1)
+## O que este build faz (v0.6.0)
 
 **Inventário e identificação**
 - Descoberta por ARP, ping, mDNS e SSDP; fabricante pelo MAC.
@@ -69,7 +69,7 @@ do switch (SPAN) e mostra quem está na rede e o que cada aparelho acessa.
 | `exclude_macs` | `[]` | MACs fora da captura profunda (continuam no inventário). |
 | `retention_days` | `60` | Retenção desejada (a limpeza automática ainda não foi implementada). |
 | `admin_token` | `1120` | Token para alterações no painel — trocar. |
-| `ha_webhook` | *(vazio)* | Id de um webhook do Home Assistant. Quando preenchido, o Sentinela avisa o HA (em `127.0.0.1:8123`, sem sair da rede) cerca de 3 min depois de ver um aparelho inédito: nome, tipo, IP, MAC, fabricante. Não avisa de aparelho já rotulado nem de aparelho conhecido que só trocou de MAC privado; no máximo 6 avisos por hora. Desde a v0.5.1 avisa também, na hora, quando um aparelho aceita uma conexão vinda da internet (porta aberta), uma vez por semana para cada aparelho e porta. O id funciona como senha do aviso — não publicar. |
+| `ha_webhook` | *(vazio)* | Id de um webhook do Home Assistant. Quando preenchido, o Sentinela avisa o HA (em `127.0.0.1:8123`, sem sair da rede) cerca de 3 min depois de ver um aparelho inédito: nome, tipo, IP, MAC, fabricante. Não avisa de aparelho já rotulado nem de aparelho conhecido que só trocou de MAC privado; no máximo 6 avisos por hora. Desde a v0.5.1 avisa também, na hora, quando um aparelho aceita uma conexão vinda da internet (porta aberta), uma vez por semana para cada aparelho e porta. Desde a v0.6.0 manda também a lista de celulares e relógios vistos na rede nos últimos 30 min (`type: "presence"`), quando a lista muda e a cada 30 min, para o HA saber se há gente em casa. O id funciona como senha do aviso — não publicar. |
 
 ## Instalação e atualização
 

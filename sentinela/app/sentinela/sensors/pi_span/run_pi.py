@@ -64,6 +64,10 @@ async def _serve() -> None:
         asyncio.create_task(capture.run_forever(storage, settings, controls), name="span-capture"),
     ]
 
+    if url_ha:
+        presenca = ha_notify.Presenca(storage, url_ha, settings.lan_cidr)
+        tasks.append(asyncio.create_task(presenca.run_forever(), name="presenca"))
+
     print("=" * 60)
     print(" Sentinela - MODO PI (captura via SPAN)")
     print(f" Interface de captura : {settings.capture_iface}")
